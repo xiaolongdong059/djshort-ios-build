@@ -1,0 +1,392 @@
+/// 采集源首页 —— 海报网格（2026-11-28）。
+///
+/// ## 为什么不是竖滑 feed
+///
+/// 红果那套「全屏竖滑自动播放」是为**竖屏短剧**设计的：一集 60~90 秒、
+/// 竖屏满窗、划一下就换。采集源是**横屏长视频**（1920×1080，一集 40 分钟），
+/// 套进竖滑 feed 的结果是：黑屏等 9~15 秒、横屏内容塞在竖屏框里、划走就废。
+///
+/// 所以按痞帅兔（`D:\tmp\xpg\app\lib\pages\home_page.dart`）的骨架重做：
+///
+/// ```
+/// [☰]  剧集 电影 综艺 动漫          [🔍]
+/// ─────────────────────────────────
+/// [海报][海报][海报][海报]   ← 2 行 × 4 列
+///  片名                     ← 1 行
+///  简介                     ← 2 行（用户 2026-11-28 要求「先展示海报和简介」）
+/// [海报][海报][海报][海报]
+/// …
+/// ```
+///
+/// 与痞帅兔的差异：那边首页顶栏是「搜索框 + 下载 + 历史」，我们保留自己的
+/// 「☰ / 分类 tab / 搜索图标」，只换内容区 —— 这样切源时顶部交互不跳。
+///
+/// ## 复用边界
+///
+/// 痞帅兔的 `home_page.dart`（656 行）**不能直接拷**：它依赖 `core/api.dart`、
+/// `core/boot_store.dart`、`core/home_cache.dart`、`theme/app_theme.dart`、
+/// `widgets/poster_card.dart` 等 12 个自有模块，数据模型也不同。
+/// 这里只搬**布局与交互**（2×4 网格、海报比例 1:1.4、片名 1 行、点击进详情）。
+library;
+
+import 'dart:async';
+
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
+
+import '../data/net/api.dart';
+import '../data/net/source_store.dart';
+import '../domain/models/vod.dart';
+import '../infra/trace.dart';
+import 'detail_page.dart';
+
+class CmsHomePage extends StatefulWidget {
+  const CmsHomePage({super.key, this.initialTab = 0});
+
+  /// 从哪个分类开始（首页默认「剧集」，剧场默认「电影」）。
+  final int initialTab;
+
+  @override
+  State<CmsHomePage> createState() => CmsHomePageState();
+}
+
+class CmsHomePageState extends State<CmsHomePage> {
+  /// 与 `feed_page._cmsTabs` 对齐：叶子分类 id（父类没内容）。
+  static const List<List<String>> _tabs = <List<String>>[
+    <String>['剧集', '13'],
+    <String>['电影', '11'],
+    <String>['综艺', '25'],
+    <String>['动漫', '29'],
+  ];
+
+  late int _tab = widget.initialTab.clamp(0, _tabs.length - 1);
+  int _page = 1;
+  bool _loading = true;
+  bool _loadingMore = false;
+  bool _hasMore = true;
+  String? _error;
+  List<VodCard> _items = const <VodCard>[];
+  final ScrollController _scroll = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(_onScroll);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _scroll.removeListener(_onScroll);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    final p = _scroll.position;
+    if (p.pixels < p.maxScrollExtent - 600) return;
+    _loadMore();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _page = 1;
+      _hasMore = true;
+    });
+    try {
+      final list = await _fetch(_tabs[_tab][1], 1);
+      if (!mounted) return;
+      setState(() {
+        _items = list;
+        _loading = false;
+        _hasMore = list.length >= 20;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = '加载失败：$e';
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_loadingMore || !_hasMore || _loading) return;
+    setState(() => _loadingMore = true);
+    try {
+      final n = _page + 1;
+      final list = await _fetch(_tabs[_tab][1], n);
+      if (!mounted) return;
+      final merged = <int, VodCard>{for (final v in _items) v.id: v};
+      for (final v in list) {
+        merged.putIfAbsent(v.id, () => v);
+      }
+      setState(() {
+        _items = merged.values.toList();
+        _page = n;
+        _loadingMore = false;
+        _hasMore = list.isNotEmpty;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  Future<List<VodCard>> _fetch(String typeId, int page) async {
+    final data = await Api.get('/api/j/list', <String, String>{
+      'id': typeId,
+      'page': '$page',
+    });
+    final m = data is Map ? data : const <String, dynamic>{};
+    final sections = m['sections'];
+    if (sections is! List || sections.isEmpty) return const <VodCard>[];
+    final first = sections.first;
+    final items = first is Map ? first['items'] : null;
+    if (items is! List) return const <VodCard>[];
+    final out = <VodCard>[];
+    for (final v in items) {
+      if (v is! Map) continue;
+      out.add(VodCard.fromJson(Map<String, dynamic>.from(v)));
+    }
+    trace('cms.home.load', 'type=$typeId page=$page n=${out.length}');
+    return out;
+  }
+
+  void _switchTab(int i) {
+    if (i == _tab) return;
+    setState(() {
+      _tab = i;
+      _items = const <VodCard>[];
+    });
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+    _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: <Widget>[
+        _topBar(),
+        Expanded(child: _body()),
+      ],
+    );
+  }
+
+  Widget _topBar() {
+    final top = MediaQuery.of(context).padding.top;
+    return Padding(
+      padding: EdgeInsets.only(top: top + 6, left: 12, right: 8),
+      child: Row(
+        children: <Widget>[
+          for (var i = 0; i < _tabs.length; i++)
+            GestureDetector(
+              onTap: () => _switchTab(i),
+              behavior: HitTestBehavior.opaque,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      _tabs[i][0],
+                      style: TextStyle(
+                        fontSize: i == _tab ? 18 : 16,
+                        fontWeight:
+                            i == _tab ? FontWeight.w700 : FontWeight.w400,
+                        color: i == _tab
+                            ? Colors.white
+                            : Colors.white.withValues(alpha: 0.7),
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Container(
+                      width: 18,
+                      height: 3,
+                      decoration: BoxDecoration(
+                        color: i == _tab
+                            ? Colors.white
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          const Spacer(),
+          IconButton(
+            onPressed: () => _switchToHg(),
+            icon: Icon(Icons.close,
+                size: 22, color: Colors.white.withValues(alpha: 0.8)),
+            tooltip: '切回红果',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _switchToHg() async {
+    await SourceStore.set(SourceStore.hg);
+  }
+
+  Widget _body() {
+    if (_loading) {
+      return const Center(
+        child: SizedBox(
+          width: 26,
+          height: 26,
+          child: CircularProgressIndicator(strokeWidth: 2.2),
+        ),
+      );
+    }
+    if (_error != null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Text(_error!,
+                style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.7), fontSize: 13)),
+            const SizedBox(height: 12),
+            TextButton(onPressed: _load, child: const Text('重试')),
+          ],
+        ),
+      );
+    }
+    if (_items.isEmpty) {
+      return Center(
+        child: Text('这个分类暂时没内容',
+            style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.6), fontSize: 14)),
+      );
+    }
+    return ListView.builder(
+      controller: _scroll,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
+      itemCount: (_items.length + 3) ~/ 4 + (_loadingMore ? 1 : 0),
+      itemBuilder: (_, row) {
+        final start = row * 4;
+        if (start >= _items.length) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 16),
+            child: Center(
+              child: SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          );
+        }
+        final end = (start + 4) > _items.length ? _items.length : start + 4;
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            for (var i = start; i < end; i++) _cell(_items[i]),
+            for (var i = end; i < start + 4; i++) const Expanded(child: SizedBox()),
+          ],
+        );
+      },
+    );
+  }
+
+  /// 海报兜底：深色渐变 + 剧名首字。
+  ///
+  /// 为什么不画灰色空块：一屏 20 张全是灰块时，用户没法分辨「图没下下来」
+  /// 和「这个 App 坏了」。有个首字，至少能对上名字。
+  Widget _coverFallback(String name, {bool dim = false}) {
+    final ch = name.trim().isEmpty ? '?' : name.trim().substring(0, 1);
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: dim
+              ? const <Color>[Color(0xFF23232A), Color(0xFF1A1A20)]
+              : const <Color>[Color(0xFF2E3440), Color(0xFF1B1F27)],
+        ),
+      ),
+      child: Center(
+        child: Text(
+          ch,
+          style: TextStyle(
+            fontSize: 26,
+            fontWeight: FontWeight.w300,
+            color: Colors.white.withValues(alpha: dim ? 0.18 : 0.35),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _cell(VodCard v) {
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 6),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) =>
+                  DetailPage(id: v.id, name: v.name, cover: v.cover),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              // 海报 1:1.4（痞帅兔首页实测比例 254×355）
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: AspectRatio(
+                  aspectRatio: 1 / 1.4,
+                  child: v.cover.isEmpty
+                      ? _coverFallback(v.name)
+                      : CachedNetworkImage(
+                          imageUrl: Api.img(v.cover),
+                          fit: BoxFit.cover,
+                          // 采集站封面 CDN 有相当比例会断连（实测 2/5），
+                          // 灰块太像「坏了」，用剧名首字兜底，至少能分清卡片。
+                          errorWidget: (_, __, ___) => _coverFallback(v.name),
+                          placeholder: (_, __) => _coverFallback(v.name, dim: true),
+                        ),
+                ),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                v.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 13,
+                  color: Colors.white,
+                  height: 1.25,
+                ),
+              ),
+              // 简介 2 行（用户要求「首页先展示海报和简介」）。
+              // 采集站的列表接口 `ac=list` 不带 vod_content，只有详情才有；
+              // 所以这里优先显示 remark（更新至第N集 / 已完结），
+              // 详情页再补完整简介。
+              if (v.brief.isNotEmpty || v.remark.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    v.brief.isNotEmpty ? v.brief : v.remark,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1.3,
+                      color: Colors.white.withValues(alpha: 0.55),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
