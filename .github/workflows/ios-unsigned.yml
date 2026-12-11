@@ -1,0 +1,178 @@
+name: Build iOS Unsigned IPA
+
+# 产出「未签名 IPA」：不需要 Mac 本机。签名在 Windows 侧用 Sideloadly + Apple ID 完成。
+# 为什么发 Release 而不是 artifact：
+#   GitHub 的 artifact 存储配额（500MB/账号）早被旧项目占满，上传会直接失败
+#   （2026-11-18 首次运行就栽在「上传产物」，编译与打包其实都成功了）。
+#   Release 资产不计入 artifact 配额，所以改成发 Release，本地用 API/gh 取。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ios_hwdec:
+        description: 'iOS hwdec: no / auto-copy / videotoolbox'
+        required: false
+        default: 'no'
+  push:
+    # 2026-12-02：**去掉了 paths 过滤**。
+    #
+    # 镜像仓库 `djshort-ios-build` 是用 `git init` 新建历史 + force push 过去的，
+    # 推上去的 commit `parents: []`（无父节点）。GitHub 对「无关历史的强制推送」
+    # 算不出 paths 的 diff，过滤条件不成立 → **workflow 一次都没触发**
+    # （实测：commit 上 check-runs 为 0，actions/workflows 里 state 仍是 active）。
+    # 我们的 push 频率本来就低，去掉过滤换「一定能触发」更划算。
+    branches: [main, master, feat/ios-mdk-poc]
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    # 2026-12-02：**回到 macos-latest**。
+    #
+    # 上一版我把它固定成 `macos-14`，结果 GitHub 把它解析成
+    # `macos-14-arm64-u4-default` 这个具体规格标签，而当前账户不支持，
+    # 于是 run 在 1 秒内被 cancelled，注释写的是：
+    #   不支持标签 "macos-14-arm64-u4-default"
+    # （12-02 10:47 在 dongxl678/dj1 上抓到的原文）
+    #
+    # 教训：GitHub 正在灰度「按规格选 runner」的机制，把 `macos-XX` 这类
+    # 版本标签写死反而会命中不支持的规格。用 `macos-latest` 让 GitHub
+    # 自己挑，是当前唯一稳的写法。
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境自检
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.8'
+          channel: stable
+          cache: true
+
+      - name: 依赖
+        working-directory: app
+        run: |
+          flutter pub get
+          ls -la ios
+
+      - name: 编译 iOS（不签名）
+        working-directory: app
+        run: |
+          set -o pipefail
+          VER_LINE=$(grep -m1 '^version:' pubspec.yaml | sed 's/version:[[:space:]]*//' | tr -d '\r')
+          APP_VERSION="${VER_LINE%%+*}"
+          APP_BUILD="${VER_LINE##*+}"
+          [ "$APP_BUILD" = "$VER_LINE" ] && APP_BUILD=0
+          echo "注入版本：$APP_VERSION ($APP_BUILD)"
+          # 2026-12-01：iOS 硬解实验开关（见 playback_session.hwdecMode 注释）。
+          # push 触发时 inputs 为空 → 落到 HWDEC 环境变量（默认 auto-copy）：
+          # 龙哥这轮要的就是硬解包；以后要软解包走 workflow_dispatch 传 no。
+          HWDEC="${{ github.event.inputs.ios_hwdec }}"
+          if [ -z "$HWDEC" ]; then HWDEC="auto-copy"; fi
+          echo "iOS hwdec = $HWDEC"
+          # 2026-12-08：生产域名已停用，workflow 不再带后端域名兜底。
+          # 纯客户端包不注入 API_BASE；要联网后端时在仓库 Variables 配 API_BASE，
+          # 配了才追加 --dart-define=API_BASE=<value>，未配则完全不传该 token。
+          API_BASE="${{ vars.API_BASE }}"
+          DEF_API=""
+          if [ -n "$API_BASE" ]; then DEF_API="--dart-define=API_BASE=$API_BASE"; fi
+          if [ -n "$DEF_API" ]; then echo "API_BASE = $API_BASE"; else echo "API_BASE 未配置：纯客户端包，不注入后端地址"; fi
+          # 2026-11-26: 源码不再内置后端域名，这一版是纯本地包。
+          # 要联网后端：仓库 Settings > Variables 加 API_BASE，并在下面自行补一行
+          #   --dart-define=API_BASE=<value>
+          # 2026-12-02 22:5x：**必须去掉 `--dart-define=MDK_POC=1`**。
+          # 带上它 App 会直接进 `MdkPocPage`（POC 探针页），跳过登录/首页/播放会话 ——
+          # 那是阶段 0 验 MDK 能不能播用的包，不是正式 App（装上去「不是播放的 APP」）。
+          # 现在要走真实链路（PlaybackSession → backend 选内核），所以不传它。
+          # TRACE / DEBUG_BRIDGE 保留：排障要用，不影响正式流程。
+          flutter build ios --release --no-codesign \
+            --dart-define=APP_VERSION="$APP_VERSION" \
+            --dart-define=APP_BUILD="$APP_BUILD" \
+            --dart-define=IOS_HWDEC="$HWDEC" \
+            $DEF_API \
+            --dart-define=TRACE=1 \
+            --dart-define=DEBUG_BRIDGE=1 \
+            2>&1 | tee /tmp/build.log
+          APP=$(find build -maxdepth 4 -name Runner.app -type d | head -1)
+          if [ -z "$APP" ]; then
+            echo "::error::编译返回 0 但没有产出 Runner.app"
+            tail -40 /tmp/build.log
+            exit 1
+          fi
+          echo "产物: $APP"
+
+      - name: 打包成 IPA
+        working-directory: app
+        run: |
+          set -euo pipefail
+          APP=$(find build -maxdepth 4 -name Runner.app -type d | head -1)
+          test -n "$APP"
+          rm -rf /tmp/Payload && mkdir -p /tmp/Payload
+          cp -R "$APP" /tmp/Payload/
+          cd /tmp && zip -qry "djshort-unsigned.ipa" Payload
+          ls -lh /tmp/djshort-unsigned.ipa
+
+      # 生成器单独一个 ipa，但**同一个 runner** 里构建：macOS 并发只有 1 路，
+      # 拆成两个 job 会排队 15 分钟然后被取消（2026-11-26 实测）。
+      - name: 编译激活码生成器（licgen）
+        # 镜像仓库只推 app/ + 本工作流，没有 licgen/ —— 以前这里 `cd licgen`
+        # 直接失败，把后面的 Release 发布整步 skip 掉（2026-11-29 run 46238707160）。
+        if: ${{ hashFiles('licgen/pubspec.yaml') != '' }}
+        run: |
+          set -euo pipefail
+          cd licgen
+          flutter pub get
+          flutter build ios --release --no-codesign
+          APP=$(find build -maxdepth 4 -name Runner.app -type d | head -1)
+          test -n "$APP"
+          rm -rf /tmp/PayloadL && mkdir -p /tmp/PayloadL/Payload
+          cp -R "$APP" /tmp/PayloadL/Payload/
+          cd /tmp/PayloadL && zip -qry licgen-unsigned.ipa Payload
+          ls -lh /tmp/PayloadL/licgen-unsigned.ipa
+
+      - name: 上传产物（优先 Release，artifact 兜底）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="ios-$(date +%Y%m%d-%H%M%S)"
+          echo "TAG=$TAG" >> $GITHUB_ENV
+          # licgen 只在私有仓库有；镜像里没有，别把不存在的文件塞给 gh。
+          ASSETS="/tmp/djshort-unsigned.ipa"
+          if [ -f /tmp/PayloadL/licgen-unsigned.ipa ]; then
+            ASSETS="$ASSETS /tmp/PayloadL/licgen-unsigned.ipa"
+          fi
+          gh release create "$TAG" $ASSETS \
+            --title "iOS unsigned $TAG" \
+            --notes "自动构建：未签名 IPA，Sideloadly 自签后安装"
+          echo "release=$TAG"
+
+      - name: 清理旧 Release（只留最新一条）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 每次构建都会新建 Release，久了会堆几十条。这里只保留最新一条，
+          # 旧的连 tag 一起删（--cleanup-tag）。
+          tags=$(gh release list --limit 50 --json tagName,createdAt             --jq '[.[] | select(.tagName | startswith("ios-"))] | .[1:][] | .tagName' || true)
+          for t in $tags; do
+            echo "删除旧 Release: $t"
+            gh release delete "$t" --yes --cleanup-tag || true
+          done
+          gh release list --limit 5
+
+      - name: artifact 兜底
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: djshort-ios-unsigned
+          path: /tmp/djshort-unsigned.ipa
+          retention-days: 1
+
