@@ -1,0 +1,24 @@
+name: playcore
+description: "播放内核抽象层：PlayBackend 接口 + MDK(fvp) 实现。T154 起只有 MDK 一个实现。"
+publish_to: 'none'
+version: 1.0.0
+
+environment:
+  sdk: ^3.13.7
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # T154（2026-12-16）：media_kit / media_kit_video 两个依赖已删除 —— 旧内核
+  # （MpvBackend）整个文件删了，留着这两个依赖会让 app 的 pubspec.lock 继续锁着
+  # 它们（虽然不带 native 库，但白背两个包）。
+  # 阶段 2（2026-12-02）：MdkBackend 用。只加依赖、不接进会话。
+  # 注意：fvp 会带原生库，产物是否含 libmdk 取决于 app/android/app/build.gradle.kts
+  # 里的 packaging.jniLibs.excludes（2026-12-10 起已反转成「默认进包」）。
+  fvp: ^0.40.0
+  # 2026-12-03：MdkBackend 把同步阻塞的 setMedia 挪到后台 isolate 执行，
+  # 需要 toNativeUtf8 / malloc（纯 Dart 包，不带原生库）。
+  ffi: ^2.1.4
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
